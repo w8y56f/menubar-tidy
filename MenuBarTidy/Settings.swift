@@ -17,6 +17,19 @@ enum InterfaceLanguage: String, CaseIterable {
 
     private static let chineseStrings: [String: String] = [
         "General": "通用",
+        "Total icons": "图标总数",
+        "Applying menu bar layout…": "正在应用菜单栏布局…",
+        "Waiting for the mouse to stop…": "等待鼠标停止移动…",
+        "Please keep the mouse still and avoid clicking.": "请暂时不要移动或点击鼠标。",
+        "Couldn’t safely open": "无法安全打开",
+        "Couldn't place these icons, please try again:": "以下图标未能移动到指定位置，请重试：",
+        "Batch Organize": "批量整理",
+        "Select All": "全选",
+        "Deselect All": "取消全选",
+        "Invert Selection": "反选",
+        "Done": "完成",
+        "Select": "选择",
+        "Deselect": "取消选择",
         "Menu Bar Layout": "菜单栏布局",
         "Permissions": "权限",
         "About": "关于",
@@ -42,7 +55,6 @@ enum InterfaceLanguage: String, CaseIterable {
         "Fixed by macOS": "由 macOS 固定",
         "Unavailable for dragging": "当前无法拖动",
         "Drag icons to move them between groups or change their order.": "拖动图标可切换分组或调整顺序。",
-        "Build time in your local time zone": "构建时间（本地时区）",
         "Chevron": "尖括号",
         "Arrow": "箭头",
         "Dot": "圆点",
@@ -126,6 +138,8 @@ struct MenuBarIcon: Identifiable {
     var image: NSImage?
     var isMovable = true
     var isSystemFixed = false
+    var isTidyToggle = false
+    var canAnchorDrop: Bool { isMovable || isTidyToggle }
     var identity: String?
     var isNew = false
     var isOnScreen = true
@@ -174,8 +188,21 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var loginStatus = SMAppService.mainApp.status
     @Published private(set) var accessibility = AXIsProcessTrusted()
     @Published private(set) var screenRecording = CGPreflightScreenCaptureAccess()
-    @Published private(set) var groups: [LayoutGroup: [MenuBarIcon]] = [:]
+    @Published private(set) var groups: [LayoutGroup: [MenuBarIcon]] = [:] {
+        didSet {
+            if let batchGroup {
+                let movable = Set(groups[batchGroup, default: []].filter(\.isMovable).map(\.id))
+                batchSelection.formIntersection(movable)
+            }
+        }
+    }
+    @Published private(set) var batchGroup: LayoutGroup?
+    @Published private(set) var batchSelection: Set<CGWindowID> = []
     @Published private(set) var working = false
+    @Published private(set) var extraVisibleIconCount = 0
+    var totalIconCount: Int {
+        groups.values.reduce(extraVisibleIconCount) { $0 + $1.count }
+    }
     @Published private(set) var layoutMessage: String?
     @Published private(set) var loginError: String?
 
@@ -184,14 +211,20 @@ final class SettingsModel: ObservableObject {
     private var placements: [String: String]?
     private var activeIcons: Set<CGWindowID> = []
     private var hasLoadedLayout = false
+    private var needsLayoutPreviews = true
     private var lastObservedWindows: [CGWindowID]?
     private var placementAttempts: [CGWindowID: Int] = [:]
     private var newIconDeadlines: [String: Date] = [:]
     private var layoutOpen = false
-    private typealias Move = (id: CGWindowID, group: LayoutGroup, anchor: CGWindowID?)
+    private typealias Move = (ids: [CGWindowID], group: LayoutGroup, anchor: CGWindowID?)
     private var pendingMoves: [Move] = []
     private var syncingMoves = false
-    var canDrag: Bool { accessibility && (!working || syncingMoves) }
+    var canDrag: Bool { accessibility && !working }
+    @Published private(set) var moveTotal = 0
+    @Published private(set) var moveCompleted = 0
+    @Published private(set) var waitingForMouse = false
+    @Published private(set) var showMoveOverlay = false
+    @Published private(set) var failedIcons: [String] = []
 
     private let dragPrefix = UUID().uuidString + ":"
 
@@ -203,7 +236,9 @@ final class SettingsModel: ObservableObject {
     func refreshStatus() {
         loginStatus = SMAppService.mainApp.status
         accessibility = AXIsProcessTrusted()
-        screenRecording = CGPreflightScreenCaptureAccess()
+        let canCapture = CGPreflightScreenCaptureAccess()
+        if screenRecording != canCapture { needsLayoutPreviews = true }
+        screenRecording = canCapture
     }
 
     func setLogin(_ enabled: Bool) {
@@ -242,40 +277,93 @@ final class SettingsModel: ObservableObject {
         refreshStatus()
     }
 
-    func dragToken(for icon: MenuBarIcon) -> String {
-        dragPrefix + String(icon.id)
+    func toggleBatchMode(in group: LayoutGroup) {
+        guard batchGroup == nil || batchGroup == group else { return }
+        batchGroup = batchGroup == nil ? group : nil
+        batchSelection.removeAll()
+        if batchGroup == nil { updateLayoutIfNeeded() }
     }
 
-    func acceptDrop(_ tokens: [String], in group: LayoutGroup, before anchor: CGWindowID?) -> Bool {
-        guard canDrag, let token = tokens.first, token.hasPrefix(dragPrefix),
-              let id = CGWindowID(token.dropFirst(dragPrefix.count)), id != anchor,
-              groups.values.joined().contains(where: { $0.id == id && $0.isMovable }) else { return false }
-        guard let source = groups.first(where: { $0.value.contains { $0.id == id } })?.key,
-              let oldIndex = groups[source]?.firstIndex(where: { $0.id == id }) else { return false }
+    func toggleBatchSelection(_ id: CGWindowID) {
+        guard let batchGroup,
+              groups[batchGroup, default: []].contains(where: { $0.id == id && $0.isMovable }) else { return }
+        if !batchSelection.insert(id).inserted { batchSelection.remove(id) }
+    }
+
+    var selectableBatchIDs: Set<CGWindowID> {
+        guard let batchGroup else { return [] }
+        return Set(groups[batchGroup, default: []].filter(\.isMovable).map(\.id))
+    }
+
+    func selectAllInBatch() { batchSelection = selectableBatchIDs }
+    func deselectAllInBatch() { batchSelection.removeAll() }
+    func invertBatchSelection() { batchSelection = selectableBatchIDs.subtracting(batchSelection) }
+
+    func dragToken(for icon: MenuBarIcon, in group: LayoutGroup) -> String? {
+        guard canDrag, icon.isMovable else { return nil }
+        if let batchGroup {
+            guard batchGroup == group, batchSelection.contains(icon.id) else { return nil }
+            let ordered = groups[group, default: []].filter { batchSelection.contains($0.id) }
+            return dragPrefix + ordered.map { String($0.id) }.joined(separator: ",")
+        }
+        return dragPrefix + String(icon.id)
+    }
+
+    func acceptDrop(_ token: String, in group: LayoutGroup, before anchor: CGWindowID?) -> Bool {
+        guard canDrag, token.hasPrefix(dragPrefix) else { return false }
+        let parts = token.dropFirst(dragPrefix.count).split(separator: ",", omittingEmptySubsequences: false)
+        let ids = Set(parts.compactMap { CGWindowID($0) })
+        guard !ids.isEmpty, ids.count == parts.count,
+              let source = groups.first(where: { $0.value.contains { ids.contains($0.id) } })?.key
+        else { return false }
+        let moving = groups[source, default: []].filter { $0.isMovable && ids.contains($0.id) }
+        guard moving.count == ids.count, anchor.map({ !ids.contains($0) }) ?? true else { return false }
+
         var reordered = groups
-        let icon = reordered[source]!.remove(at: oldIndex)
+        reordered[source]?.removeAll { ids.contains($0.id) }
         var destination = reordered[group, default: []]
-        let index = anchor.flatMap { target in destination.firstIndex { $0.id == target } }
-            ?? destination.lastIndex(where: \.isMovable).map { $0 + 1 } ?? 0
-        destination.insert(icon, at: index)
+        let index: Int
+        if let anchor {
+            guard let position = destination.firstIndex(where: { $0.id == anchor && $0.canAnchorDrop }) else { return false }
+            index = position
+        } else {
+            index = destination.lastIndex(where: \.canAnchorDrop).map { $0 + 1 } ?? 0
+        }
+        destination.insert(contentsOf: moving, at: index)
         reordered[group] = destination
+        batchSelection.removeAll()
+        if source == group && destination.map(\.id) == groups[group, default: []].map(\.id) { return true }
         groups = reordered
-        // Keep intervening moves in order because they may depend on this anchor.
-        if pendingMoves.last?.id == id { pendingMoves.removeLast() }
-        pendingMoves.append((id, group, anchor))
+
+        pendingMoves.append((moving.map(\.id), group, anchor))
         if !working { inspectLayout() }
         return true
     }
 
     func setLayoutOpen(_ open: Bool) {
         layoutOpen = open
-        if open { refreshLayout() }
+        if open {
+            refreshStatus()
+            updateLayoutIfNeeded()
+        } else {
+            batchGroup = nil
+            batchSelection.removeAll()
+        }
     }
 
     var menuBarCheckInterval: Duration { layoutOpen ? .milliseconds(400) : .seconds(2) }
 
+    func updateLayoutIfNeeded() {
+        guard layoutOpen, batchGroup == nil, !working else { return }
+        if !hasLoadedLayout {
+            refreshLayout()
+        } else {
+            checkForMenuBarChanges()
+        }
+    }
+
     func checkForMenuBarChanges() {
-        guard !working, layoutOpen || AXIsProcessTrusted(), let controller,
+        guard batchGroup == nil, !working, layoutOpen || AXIsProcessTrusted(), let controller,
               ![CGMouseButton.left, .right, .center].contains(where: {
                   CGEventSource.buttonState(.combinedSessionState, button: $0)
               }),
@@ -286,10 +374,11 @@ final class SettingsModel: ObservableObject {
         let observed = trackedWindows(in: windows, layer: divider.layer)
         let observedIDs = Set(observed)
         let retryPending = placementAttempts.contains { observedIDs.contains($0.key) && $0.value < 2 }
-        guard lastObservedWindows != observed || retryPending else { return }
+        let needsPreviews = layoutOpen && screenRecording && needsLayoutPreviews
+        guard lastObservedWindows != observed || retryPending || needsPreviews else { return }
         let onlyOrderChanged = lastObservedWindows.map { Set($0) == observedIDs } ?? false
         lastObservedWindows = observed
-        inspectLayout(reuseIconDetails: onlyOrderChanged)
+        inspectLayout(reuseIconDetails: onlyOrderChanged && !needsPreviews)
     }
 
     func prepareStartupLayout() {
@@ -299,6 +388,7 @@ final class SettingsModel: ObservableObject {
 
     func refreshLayout() {
         guard !working else { return }
+        failedIcons = []
         placementAttempts.removeAll()
         inspectLayout()
     }
@@ -309,6 +399,19 @@ final class SettingsModel: ObservableObject {
         syncingMoves = !pendingMoves.isEmpty
         working = true
         layoutMessage = nil
+        var delayedOverlay: Task<Void, Never>?
+        if let move = pendingMoves.first {
+            failedIcons = []
+            moveTotal = move.ids.count
+            if moveTotal > 1 {
+                showMoveOverlay = true
+            } else {
+                delayedOverlay = Task {
+                    do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                    showMoveOverlay = true
+                }
+            }
+        }
         Task {
             // Some apps report a hidden item's position only in the collapsed menu bar.
             var appNames: [CGWindowID: String] = [:]
@@ -323,6 +426,11 @@ final class SettingsModel: ObservableObject {
             }
             controller.revealLayoutForInspection(true)
             defer {
+                delayedOverlay?.cancel()
+                showMoveOverlay = false
+                moveTotal = 0
+                moveCompleted = 0
+                waitingForMouse = false
                 syncingMoves = false
                 working = false
                 if !pendingMoves.isEmpty { inspectLayout() }
@@ -333,8 +441,12 @@ final class SettingsModel: ObservableObject {
                 : nil
             guard var snapshot = readLayout(controller, cachedNames: cachedNames) else {
                 controller.revealLayoutForInspection(false)
+                failedIcons = pendingMoves.flatMap { $0.ids }.compactMap { cachedNames?[$0]?.displayName }
                 pendingMoves.removeAll()
                 groups = [:]
+                extraVisibleIconCount = 0
+                hasLoadedLayout = false
+                needsLayoutPreviews = true
                 layoutMessage = "The menu bar layout is unavailable. Keep the menu bar visible and quit any other menu bar manager, then refresh."
                 return
             }
@@ -342,23 +454,15 @@ final class SettingsModel: ObservableObject {
             if syncingMoves {
                 while !pendingMoves.isEmpty {
                     let move = pendingMoves.removeFirst()
-                    for _ in 0..<2 {
-                        let before = snapshot.observedWindows
-                        let sent = await moveIcon(move.id, to: move.group, before: move.anchor, using: snapshot)
-                        guard let updated = readLayout(controller, cachedNames: cachedNames) else { break }
-                        snapshot = updated
-                        // Retry only an ignored drag, never overwrite a concurrent layout change.
-                        if !sent || before != updated.observedWindows ||
-                            updated.containsMove(move.id, to: move.group, before: move.anchor) { break }
-                    }
-                    guard snapshot.containsMove(move.id, to: move.group, before: move.anchor) else {
-                        pendingMoves.removeAll()
-                        layoutMessage = "macOS couldn’t apply the move. Showing the current layout."
-                        break
-                    }
-                    placementAttempts.removeValue(forKey: move.id)
-                    if let identity = snapshot.iconsByID[move.id]?.identity {
-                        newIconDeadlines.removeValue(forKey: identity)
+                    snapshot = await applyMove(move, using: snapshot, controller: controller)
+                    let missing = snapshot.unplacedIDs(move.ids, in: move.group, before: move.anchor)
+                    failedIcons = missing.compactMap { cachedNames?[$0]?.displayName }
+                    moveCompleted = move.ids.count - missing.count
+                    for id in move.ids {
+                        placementAttempts.removeValue(forKey: id)
+                        if let identity = snapshot.iconsByID[id]?.identity {
+                            newIconDeadlines.removeValue(forKey: identity)
+                        }
                     }
                 }
             } else {
@@ -366,6 +470,7 @@ final class SettingsModel: ObservableObject {
             }
             hasLoadedLayout = true
             recordLayout(snapshot)
+            extraVisibleIconCount = snapshot.extraVisibleIconCount
             let previews = screenRecording
                 ? Dictionary(uniqueKeysWithValues: groups.values.joined().compactMap { icon in
                     icon.image.map { (icon.id, $0) }
@@ -383,6 +488,7 @@ final class SettingsModel: ObservableObject {
                 return layoutOpen && screenRecording
                     ? withNativePreviews(icons, refresh: cachedNames == nil) : icons
             }
+            needsLayoutPreviews = !layoutOpen || !screenRecording
             controller.revealLayoutForInspection(false)
             // Rebase onto the actual collapsed geometry so our own expansion
             // does not look like a new reorder on the next observation.
@@ -392,6 +498,40 @@ final class SettingsModel: ObservableObject {
                 lastObservedWindows = trackedWindows(in: windows, layer: divider.layer)
             }
         }
+    }
+
+    private func applyMove(_ move: Move, using initial: LayoutSnapshot,
+                           controller: MenuBarController) async -> LayoutSnapshot {
+        var snapshot = initial
+        let cached = initial.iconsByID
+        for attempt in 0..<3 {
+            var anchor = move.anchor
+            for id in move.ids.reversed() {
+                if !snapshot.containsMove(id, to: move.group, before: anchor) {
+                    if attempt > 0 || move.ids.count > 1 {
+                        await waitForDivider(controller, expanded: true)
+                    }
+                    await waitForMouseIdle()
+                    guard let current = readLayout(controller, cachedNames: cached) else {
+                        NSLog("Menu bar move attempt \(attempt + 1): layout unavailable")
+                        break
+                    }
+                    snapshot = current
+                    _ = await moveIcon(id, to: move.group, before: anchor, using: current, attempt: attempt)
+                    if let updated = readLayout(controller, cachedNames: cached) { snapshot = updated }
+                }
+                moveCompleted = move.ids.count - snapshot.unplacedIDs(move.ids, in: move.group, before: move.anchor).count
+                // A missed drag cannot serve as the next item's destination.
+                if snapshot.containsMove(id, to: move.group, before: anchor) { anchor = id }
+            }
+            if move.ids.count > 1 {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            if let settled = readLayout(controller, cachedNames: cached) { snapshot = settled }
+            if snapshot.unplacedIDs(move.ids, in: move.group, before: move.anchor).isEmpty { break }
+            if !CGPreflightPostEventAccess() { break }
+        }
+        return snapshot
     }
 
     private func waitForDivider(_ controller: MenuBarController, expanded: Bool) async {
@@ -483,26 +623,58 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    private func moveIcon(_ id: CGWindowID, to group: LayoutGroup, before anchor: CGWindowID?,
-                          using snapshot: LayoutSnapshot) async -> Bool {
-        if snapshot.containsMove(id, to: group, before: anchor) { return true }
-        guard let icon = snapshot.groups.values.joined().first(where: { $0.id == id && $0.isMovable }),
-              let target = snapshot.destination(in: group, before: anchor),
-              snapshot.display.contains(icon.frame.center), snapshot.display.contains(target),
-              CGPreflightPostEventAccess(),
-              let source = CGEventSource(stateID: .hidSystemState) else { return false }
-
-        let idleDeadline = ContinuousClock.now + .seconds(2)
-        while [CGMouseButton.left, .right, .center].contains(where: {
+    private func mouseIsBusy(quietPeriod: TimeInterval) -> Bool {
+        [CGMouseButton.left, .right, .center].contains {
             CGEventSource.buttonState(.combinedSessionState, button: $0)
-        }) || CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved) < 0.045 {
-            guard ContinuousClock.now < idleDeadline else { return false }
-            try? await Task.sleep(for: .milliseconds(15))
+        } || CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved) < quietPeriod
+    }
+
+    private func waitForMouseIdle() async {
+        guard mouseIsBusy(quietPeriod: 0.075) else { return }
+        waitingForMouse = true
+        defer { waitingForMouse = false }
+        while mouseIsBusy(quietPeriod: 0.25) {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+    }
+
+    private func moveIcon(_ id: CGWindowID, to group: LayoutGroup, before anchor: CGWindowID?,
+                          using snapshot: LayoutSnapshot, attempt: Int = 0, temporary: Bool = false,
+                          displayID: CGDirectDisplayID = CGMainDisplayID()) async -> Bool {
+        func failed(_ reason: String) -> Bool {
+            NSLog("Menu bar move id=\(id) group=\(group.rawValue) attempt=\(attempt + 1) failed: \(reason)")
+            return false
+        }
+        if snapshot.containsMove(id, to: group, before: anchor) { return true }
+        guard let icon = snapshot.iconsByID[id] else { return failed("source missing") }
+        guard snapshot.display.contains(icon.frame.center) else { return failed("source off screen") }
+        guard icon.isMovable else { return failed("source fixed") }
+        let target: CGPoint
+        if temporary && group == .hidden {
+            // The items to the left shift right as the source leaves Visible.
+            let divider = snapshot.hidden.frame
+            target = CGPoint(x: divider.minX + icon.frame.width + 8, y: divider.midY)
+        } else if let destination = snapshot.destination(in: group, before: anchor) {
+            target = destination
+        } else {
+            return failed("destination missing")
+        }
+        guard snapshot.display.contains(target) else { return failed("destination off screen") }
+        guard CGPreflightPostEventAccess() else { return failed("event access denied") }
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return failed("event source unavailable") }
+
+        if !syncingMoves {
+            let idleDeadline = ContinuousClock.now + .seconds(2)
+            while mouseIsBusy(quietPeriod: 0.045) {
+                guard ContinuousClock.now < idleDeadline else { return failed("mouse busy") }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
         }
         let tag = Int64.random(in: 1...Int64.max)
         let start = icon.frame.center
         let windows = snapshot.groups.values.joined().map { $0 } + [snapshot.hidden, snapshot.alwaysHidden]
-        guard let targetWindow = windows.first(where: { $0.frame.contains(target) }) else { return false }
+        let destination = temporary && group == .hidden ? snapshot.hidden : windows.first { $0.frame.contains(target) }
+        guard let targetWindow = destination else { return failed("target window missing") }
         func event(_ type: CGEventType, at point: CGPoint, window: CGWindowID) -> CGEvent? {
             guard let event = CGEvent(mouseEventSource: source, mouseType: type,
                                       mouseCursorPosition: point, mouseButton: .left) else { return nil }
@@ -511,29 +683,47 @@ final class SettingsModel: ObservableObject {
             event.setIntegerValueField(.mouseEventClickState, value: 1)
             event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window))
             event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window))
+            // Route the drag to the status window even when the notch obscures it.
+            if temporary, let windowField = CGEventField(rawValue: 0x33) {
+                event.setIntegerValueField(windowField, value: Int64(window))
+            }
             return event
         }
-        let middle = CGPoint(x: (start.x + target.x) / 2, y: target.y)
+        // Keep the fast path, then give macOS more time to start and track the drag.
+        let steps = [2, 9, 19][attempt]
+        let interval = [12, 15, 15][attempt]
+        var path: [CGEvent] = []
+        for step in 1...steps {
+            let fraction = CGFloat(step) / CGFloat(steps)
+            let point = CGPoint(x: start.x + (target.x - start.x) * fraction,
+                                y: start.y + (target.y - start.y) * fraction)
+            guard let drag = event(.leftMouseDragged, at: point, window: id) else {
+                return failed("drag event unavailable")
+            }
+            path.append(drag)
+        }
         guard let down = event(.leftMouseDown, at: start, window: id),
-              let beginDrag = event(.leftMouseDragged, at: middle, window: id),
-              let drag = event(.leftMouseDragged, at: target, window: id),
               let up = event(.leftMouseUp, at: target, window: targetWindow.id),
-              let cursor = MenuBarMoveCursor(tag: tag) else { return false }
+              let cursor = MenuBarMoveCursor(tag: tag) else { return failed("cursor or mouse event unavailable") }
 
         source.localEventsSuppressionInterval = 0
         do {
             defer { cursor.restore() }
-            down.post(tap: .cgSessionEventTap)
-            try? await Task.sleep(for: .milliseconds(12))
-            beginDrag.post(tap: .cgSessionEventTap)
-            try? await Task.sleep(for: .milliseconds(12))
-            drag.post(tap: .cgSessionEventTap)
-            try? await Task.sleep(for: .milliseconds(12))
-            up.post(tap: .cgSessionEventTap)
-            let deadline = ContinuousClock.now + .milliseconds(40)
-            while !cursor.receivedUp && ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(2))
+            // Some obscured status items only start dragging through the session event tap.
+            // Keep the window ID on the event and retry through that route on the second pass.
+            if temporary, !icon.isOnScreen, attempt != 1,
+               let owner = menuBarWindows(displayID: displayID)?.first(where: { $0.icon.id == id })?.owner {
+                down.postToPid(owner)
+            } else {
+                down.post(tap: .cgSessionEventTap)
             }
+            for drag in path {
+                try? await Task.sleep(for: .milliseconds(interval))
+                drag.post(tap: .cgSessionEventTap)
+            }
+            try? await Task.sleep(for: .milliseconds(interval))
+            up.post(tap: .cgSessionEventTap)
+            await cursor.waitForRelease()
         }
         guard let controller else { return false }
         let deadline = ContinuousClock.now + .milliseconds(450)
@@ -541,13 +731,13 @@ final class SettingsModel: ObservableObject {
         var matched = false
         repeat {
             try? await Task.sleep(for: .milliseconds(25))
-            guard let current = readLayout(controller, cachedNames: cached) else { continue }
+            guard let current = readLayout(controller, cachedNames: cached, displayID: displayID) else { continue }
             let placed = current.containsMove(id, to: group, before: anchor)
             if placed && matched { return true }
             matched = placed
         } while ContinuousClock.now < deadline
-        // The event was delivered. The caller verifies the final position against a fresh layout.
-        return true
+        let reason = cursor.receivedUp ? "position unconfirmed" : "mouse up unobserved"
+        return failed("\(reason), start=\(start), target=\(target)")
     }
 
     func hasCompactDivider(named name: String) -> Bool {
@@ -594,27 +784,137 @@ final class SettingsModel: ObservableObject {
         guard CGPreflightScreenCaptureAccess() else { return items }
         return items.map { icon in
             var icon = icon
-            if (refresh || icon.image == nil), let image = StatusItemImage.capture(icon.id) {
+            if !icon.isTidyToggle, (refresh || icon.image == nil), let image = StatusItemImage.capture(icon.id) {
                 icon.image = image
             }
             return icon
         }
     }
 
-    func pressOverflowItem(_ item: MenuBarIcon, on screen: NSScreen) -> String? {
-        guard AXIsProcessTrusted() else { return "Accessibility access is required to open this item" }
-        guard let displayID = screen.displayID,
-              let current = menuBarWindows(displayID: displayID)?.first(where: { $0.icon.id == item.id })?.icon
-        else { return "Couldn’t find \(item.name) in the menu bar" }
-        // AXPress targets the status item directly, including items covered by
-        // application menus or the camera housing after the divider expands.
-        let entries = accessibleItemNames()
-        let match = entries.first { $0.position.distance(to: current.frame.center) < 6 }
-            ?? item.identity.flatMap { identity in entries.first { $0.identity == identity } }
-        guard let match, AXUIElementPerformAction(match.element, kAXPressAction as CFString) == .success else {
-            return "Couldn’t open \(item.name)"
+    func activateHidden(_ item: MenuBarIcon, on screen: NSScreen, right: Bool,
+                        waitForClose: @MainActor (Set<CGWindowID>) async -> Void) async -> String? {
+        guard !working, let controller, let display = screen.displayID,
+              AXIsProcessTrusted(), CGPreflightPostEventAccess() else {
+            return language.text("Accessibility access is required to open this item")
         }
-        return nil
+        working = true
+        defer {
+            controller.expandForActivation(false)
+            working = false
+        }
+        let cache = Dictionary(uniqueKeysWithValues: groups.values.joined().map { ($0.id, $0) })
+        func layout() -> LayoutSnapshot? {
+            guard NSScreen.screens.contains(screen) else { return nil }
+            return readLayout(controller, cachedNames: cache, displayID: display)
+        }
+        func resolve(_ original: MenuBarIcon, in snapshot: LayoutSnapshot) -> MenuBarIcon? {
+            if let current = snapshot.iconsByID[original.id] {
+                guard original.identity == nil || current.identity == nil || current.identity == original.identity else { return nil }
+                return current
+            }
+            guard let identity = original.identity else { return nil }
+            guard let fresh = readLayout(controller, cachedNames: nil, displayID: display) else { return nil }
+            let matches = fresh.iconsByID.values.filter { $0.identity == identity }
+            return matches.count == 1 ? matches.first : nil
+        }
+        func expand() async {
+            controller.expandForActivation(true)
+            var previous: CGRect?
+            for _ in 0..<16 {
+                try? await Task.sleep(for: .milliseconds(30))
+                if let frame = layout()?.hidden.frame, frame.width < 100 {
+                    if previous == frame { return }
+                    previous = frame
+                }
+            }
+        }
+        // The first visible item may temporarily sit between the two Tidy controls.
+        // Aim for a stable icon on the visible side of the toggle.
+        func visibleAnchor(_ snapshot: LayoutSnapshot, excluding id: CGWindowID, attempt: Int) -> CGWindowID? {
+            guard let windows = menuBarWindows(displayID: display),
+                  let toggle = controlWindow("MenuBarTidy.Toggle", in: windows, controller: controller)
+            else { return nil }
+            let candidates = snapshot.groups[.visible, default: []].filter {
+                $0.isMovable && $0.isOnScreen && $0.frame.minX >= toggle.icon.frame.maxX &&
+                    $0.id != id
+            }
+            return (candidates.dropFirst(attempt).first ?? candidates.first)?.id
+        }
+        let error = language.text("Couldn’t safely open") + " " + item.displayName
+        guard let collapsed = layout(), let source = resolve(item, in: collapsed),
+              collapsed.groups[.hidden]?.contains(where: { $0.id == source.id }) == true else { return error }
+        await expand()
+        guard let initial = layout(), let original = resolve(source, in: initial) else { return error }
+
+        func visible(_ icon: MenuBarIcon) -> Bool {
+            icon.isOnScreen && MenuBarFit.contains(icon.frame, in: screen.menuBarStatusArea,
+                                                   after: applicationMenuEnd(in: initial.display))
+        }
+        let needsMove = !visible(original)
+        if needsMove {
+            for attempt in 0..<3 {
+                guard !controller.endActivation, let current = layout() else { break }
+                if let icon = current.iconsByID[original.id], visible(icon),
+                   current.groups[.visible]?.contains(where: { $0.id == original.id }) == true { break }
+                let anchor = visibleAnchor(current, excluding: original.id, attempt: attempt)
+                if await moveIcon(original.id, to: .visible, before: anchor, using: current,
+                                  attempt: attempt, temporary: true, displayID: display) { break }
+            }
+            controller.expandForActivation(false)
+            try? await Task.sleep(for: .milliseconds(180))
+        }
+        var clicked = false
+        if !controller.endActivation, NSScreen.screens.contains(screen),
+           let snapshot = layout(), let target = resolve(original, in: snapshot), visible(target),
+           let latest = menuBarWindows(displayID: display)?.first(where: { $0.icon.id == target.id }),
+           latest.icon.frame == target.frame, latest.icon.isOnScreen {
+            let previous = Set(transientWindows().keys)
+            clicked = await clickStatusItem(target, right: right)
+            if clicked { await waitForClose(previous) }
+        }
+        // The compact divider is the right edge of Hidden. Accept any position
+        // inside the group once macOS has settled, and never queue a later move.
+        if needsMove {
+            for attempt in 0..<2 {
+                guard let current = layout(), let icon = resolve(original, in: current),
+                      current.groups[.visible]?.contains(where: { $0.id == icon.id }) == true else { break }
+                await expand()
+                guard let expanded = layout(), expanded.hidden.frame.width < 100,
+                      expanded.groups[.visible]?.contains(where: { $0.id == icon.id }) == true else { break }
+                _ = await moveIcon(icon.id, to: .hidden, before: nil, using: expanded,
+                                   attempt: attempt, temporary: true, displayID: display)
+                controller.expandForActivation(false)
+                try? await Task.sleep(for: .milliseconds(180))
+            }
+            if let final = layout(), let icon = resolve(original, in: final),
+               final.groups[.visible]?.contains(where: { $0.id == icon.id }) == true {
+                NSLog("Menu bar item \(icon.id) remains visible after activation")
+            }
+        }
+        return clicked ? nil : error
+    }
+
+    private func clickStatusItem(_ item: MenuBarIcon, right: Bool) async -> Bool {
+        let tag = Int64.random(in: 1...Int64.max)
+        let button: CGMouseButton = right ? .right : .left
+        let point = item.frame.center
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: right ? .rightMouseDown : .leftMouseDown,
+                                 mouseCursorPosition: point, mouseButton: button),
+              let up = CGEvent(mouseEventSource: nil, mouseType: right ? .rightMouseUp : .leftMouseUp,
+                               mouseCursorPosition: point, mouseButton: button),
+              let cursor = MenuBarMoveCursor(tag: tag) else { return false }
+        defer { cursor.restore() }
+        for event in [down, up] {
+            event.setIntegerValueField(.eventSourceUserData, value: tag)
+            event.flags = []
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(item.id))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(item.id))
+            event.post(tap: .cgSessionEventTap)
+        }
+        await cursor.waitForRelease()
+        NSLog("Clicked menu bar item \(item.id), right=\(right)")
+        return true
     }
 
 }
@@ -631,7 +931,7 @@ private final class MenuBarMoveCursor {
         self.tag = tag
         guard let point = CGEvent(source: nil)?.location else { return nil }
         restorePoint = point
-        let mask = [CGEventType.leftMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let mask = [CGEventType.leftMouseUp, .rightMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
             .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .defaultTap,
@@ -639,10 +939,10 @@ private final class MenuBarMoveCursor {
                 if let context, type != .tapDisabledByTimeout, type != .tapDisabledByUserInput {
                     let cursor = Unmanaged<MenuBarMoveCursor>.fromOpaque(context).takeUnretainedValue()
                     if event.getIntegerValueField(.eventSourceUserData) == cursor.tag {
-                        if type == .leftMouseUp { cursor.receivedUp = true }
+                        if type == .leftMouseUp || type == .rightMouseUp { cursor.receivedUp = true }
                         return Unmanaged.passUnretained(event)
                     }
-                    if type == .leftMouseUp { return Unmanaged.passUnretained(event) }
+                    if type == .leftMouseUp || type == .rightMouseUp { return Unmanaged.passUnretained(event) }
                     cursor.restorePoint.x += event.getDoubleValueField(.mouseEventDeltaX)
                     cursor.restorePoint.y += event.getDoubleValueField(.mouseEventDeltaY)
                     // Apply this delta at restoration; delivering it mid-drag would move the item.
@@ -661,6 +961,13 @@ private final class MenuBarMoveCursor {
         CGEvent.tapEnable(tap: tap, enable: true)
     }
 
+    func waitForRelease() async {
+        let deadline = ContinuousClock.now + .milliseconds(40)
+        while !receivedUp && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
     func restore() {
         if let tap { CFMachPortInvalidate(tap) }
         if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
@@ -677,6 +984,7 @@ private extension CGRect {
 
 private struct LayoutSnapshot {
     let groups: [LayoutGroup: [MenuBarIcon]]
+    let extraVisibleIconCount: Int
     let hidden: MenuBarIcon
     let alwaysHidden: MenuBarIcon
     let display: CGRect
@@ -686,10 +994,23 @@ private struct LayoutSnapshot {
         Dictionary(uniqueKeysWithValues: groups.values.joined().map { ($0.id, $0) })
     }
 
+    func unplacedIDs(_ ids: [CGWindowID], in group: LayoutGroup, before anchor: CGWindowID?) -> [CGWindowID] {
+        var missing: [CGWindowID] = []
+        var next = anchor
+        for id in ids.reversed() {
+            if containsMove(id, to: group, before: next) {
+                next = id
+            } else {
+                missing.append(id)
+            }
+        }
+        return missing.reversed()
+    }
+
     func containsMove(_ id: CGWindowID, to group: LayoutGroup, before anchor: CGWindowID?) -> Bool {
         let icons = groups[group, default: []]
         guard let index = icons.firstIndex(where: { $0.id == id }) else { return false }
-        let next = icons.dropFirst(index + 1).first(where: \.isMovable)
+        let next = icons.dropFirst(index + 1).first(where: \.canAnchorDrop)
         return next?.id == anchor
     }
 
@@ -703,7 +1024,7 @@ private struct LayoutSnapshot {
             let frame = group == .hidden ? hidden.frame : alwaysHidden.frame
             return CGPoint(x: frame.minX + frame.width * 0.25, y: frame.midY)
         }
-        if let frame = icons.last(where: \.isMovable)?.frame {
+        if let frame = icons.last(where: \.canAnchorDrop)?.frame {
             return CGPoint(x: frame.maxX - frame.width * 0.25, y: frame.midY)
         }
         if let frame = icons.first?.frame, display.contains(frame.center) {
@@ -767,12 +1088,16 @@ private func readLayout(_ controller: MenuBarController, cachedNames: [CGWindowI
     let toggle = controlWindow("MenuBarTidy.Toggle", in: windows, controller: controller)?.icon
     let alwaysHidden = alwaysHiddenWindow.icon
     let excluded = Set([hidden.id, alwaysHidden.id, toggle?.id].compactMap { $0 })
+    let systemIndicators = candidates.filter {
+        $0.name.hasPrefix("AudioVideoModule") || $0.name.hasPrefix("StatusIndicator")
+    }
+    let extraVisibleIconCount = systemIndicators.count
+    let excludedFromLayout = excluded.union(systemIndicators.map(\.id))
     var groups: [LayoutGroup: [MenuBarIcon]] = [:]
     let owners = Dictionary(uniqueKeysWithValues: windows.map { ($0.icon.id, $0.owner) })
     let names = cachedNames == nil && AXIsProcessTrusted() ? accessibleItemNames() : []
     for (index, candidate) in candidates
-        .filter({ !excluded.contains($0.id) && !$0.name.hasPrefix("AudioVideoModule")
-            && !$0.name.hasPrefix("StatusIndicator") })
+        .filter({ !excludedFromLayout.contains($0.id) })
         .sorted(by: { $0.frame.minX < $1.frame.minX }).enumerated() {
         var icon = candidate
         let accessible = names.first {
@@ -808,6 +1133,13 @@ private func readLayout(_ controller: MenuBarController, cachedNames: [CGWindowI
         if !display.contains(icon.frame.center) { icon.isMovable = false }
         groups[group, default: []].append(icon)
     }
+    if var toggle {
+        toggle.isMovable = false
+        toggle.isTidyToggle = true
+        let visible = groups[.visible, default: []]
+        let index = visible.firstIndex { $0.frame.minX > toggle.frame.minX } ?? visible.endIndex
+        groups[.visible, default: []].insert(toggle, at: index)
+    }
     let identities = groups.values.joined().compactMap(\.identity)
     let duplicates = Set(Dictionary(grouping: identities, by: { $0 }).filter { $0.value.count > 1 }.keys)
     if !duplicates.isEmpty {
@@ -819,7 +1151,8 @@ private func readLayout(_ controller: MenuBarController, cachedNames: [CGWindowI
             }
         }
     }
-    return LayoutSnapshot(groups: groups, hidden: hidden, alwaysHidden: alwaysHidden, display: display,
+    return LayoutSnapshot(groups: groups, extraVisibleIconCount: extraVisibleIconCount,
+                          hidden: hidden, alwaysHidden: alwaysHidden, display: display,
                           observedWindows: trackedWindows(in: windows, layer: hiddenWindow.layer))
 }
 
@@ -897,8 +1230,28 @@ private enum StatusItemImage {
         var window = UnsafeRawPointer(bitPattern: UInt(id))
         guard let captureWindow, let ids = CFArrayCreate(nil, &window, 1, nil),
               let image = captureWindow(.null, ids, CGWindowImageOption.boundsIgnoreFraming.rawValue)?
-                .takeRetainedValue(), image.width > 1, image.height > 1 else { return nil }
+                .takeRetainedValue(), image.width > 1, image.height > 1, hasVisiblePixels(image) else { return nil }
         return NSImage(cgImage: image, size: .zero)
+    }
+
+    private static func hasVisiblePixels(_ image: CGImage) -> Bool {
+        // Captures of hidden status items can have valid dimensions but no visible pixels.
+        // Only validated images enter the preview cache.
+        guard let context = CGContext(data: nil, width: image.width, height: image.height,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let data = context.data else { return false }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.clear(bounds)
+        context.draw(image, in: bounds)
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        for row in 0..<image.height {
+            let rowBytes = bytes + row * context.bytesPerRow
+            for column in 0..<image.width where rowBytes[column * 4 + 3] != 0 {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -980,19 +1333,6 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @State private var selection: SettingsPage? = .general
 
-    private static let buildTimestamp: String? = {
-        guard let url = Bundle.main.url(forResource: "BuildTimestamp", withExtension: "txt"),
-              let contents = try? String(contentsOf: url, encoding: .utf8),
-              let date = ISO8601DateFormatter().date(from: contents.trimmingCharacters(in: .whitespacesAndNewlines))
-        else { return nil }
-
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .autoupdatingCurrent
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return formatter.string(from: date)
-    }()
-
     var body: some View {
         NavigationSplitView {
             List(SettingsPage.allCases, selection: $selection) { page in
@@ -1003,19 +1343,9 @@ struct SettingsView: View {
         } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Text(model.language.text((selection ?? .general).rawValue))
-                            .font(.title2.bold())
-                            .accessibilityAddTraits(.isHeader)
-
-                        if (selection ?? .general) == .general, let timestamp = Self.buildTimestamp {
-                            Text(timestamp)
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .help(model.language.text("Build time in your local time zone"))
-                                .accessibilityLabel("Built \(timestamp)")
-                        }
-                    }
+                    Text(model.language.text((selection ?? .general).rawValue))
+                        .font(.title2.bold())
+                        .accessibilityAddTraits(.isHeader)
 
                     switch selection ?? .general {
                     case .general: general
@@ -1028,10 +1358,34 @@ struct SettingsView: View {
                 .padding(28)
             }
         }
+        .disabled(model.moveTotal > 0)
+        .overlay {
+            if model.showMoveOverlay {
+                ZStack {
+                    Color.black.opacity(0.16).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        Text(model.language.text(model.waitingForMouse
+                            ? "Waiting for the mouse to stop…" : "Applying menu bar layout…"))
+                            .font(.headline)
+                        ProgressView(value: Double(model.moveCompleted), total: Double(max(1, model.moveTotal)))
+                            .progressViewStyle(.linear)
+                        Text("\(model.moveCompleted) / \(model.moveTotal)").monospacedDigit()
+                        Text(model.language.text("Please keep the mouse still and avoid clicking."))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(width: 290)
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                }
+            }
+        }
         .onAppear { model.refreshStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshStatus()
-            if selection == .layout { model.refreshLayout() }
+            model.updateLayoutIfNeeded()
         }
     }
 
@@ -1089,8 +1443,12 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if model.working { ProgressView().controlSize(.small) }
+                Text("\(model.language.text("Total icons")) · \(model.totalIconCount)")
+                    .font(.callout.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .fixedSize()
                 Button(model.language.text("Refresh"), systemImage: "arrow.clockwise", action: model.refreshLayout)
-                    .disabled(model.working)
+                    .disabled(model.working || model.batchGroup != nil)
             }
 
             Label(model.language.text("Tidy simulates a ⌘-drag in the macOS menu bar to apply your layout. Your pointer may briefly shift while macOS processes that drag."),
@@ -1101,15 +1459,22 @@ struct SettingsView: View {
             if !model.accessibility {
                 Button(model.language.text("Enable Accessibility to arrange icons")) { selection = .permissions }
             }
+            if !model.failedIcons.isEmpty {
+                Label(model.language.text("Couldn't place these icons, please try again:") + " " + model.failedIcons.joined(separator: ", "),
+                      systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
             if let message = model.layoutMessage {
                 Text(model.language.text(message)).foregroundStyle(.secondary)
             }
-            ForEach(LayoutGroup.allCases, id: \.self) { group in
-                LayoutStrip(
-                    group: group,
-                    icons: model.groups[group, default: []],
-                    model: model
-                )
+            VStack(alignment: .leading, spacing: 28) {
+                ForEach(LayoutGroup.allCases, id: \.self) { group in
+                    LayoutStrip(
+                        group: group,
+                        icons: model.groups[group, default: []],
+                        model: model
+                    )
+                }
             }
         }
         .onAppear { model.setLayoutOpen(true) }
@@ -1142,9 +1507,19 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private static let aboutVersion: String = {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        guard let url = Bundle.main.url(forResource: "GitRevision", withExtension: "txt"),
+              let revision = try? String(contentsOf: url, encoding: .utf8)
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !revision.isEmpty else { return "v\(version)" }
+        return "v\(version) (\(revision))"
+    }()
+
     private var about: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Menu Bar Tidy").font(.largeTitle.bold())
+            Text("Menu Bar Tidy").font(.system(size: 15, weight: .semibold))
+            Text(Self.aboutVersion).monospacedDigit().foregroundStyle(.secondary)
             Text("Powered by Stone Wang").foregroundStyle(.secondary)
         }
     }
@@ -1160,9 +1535,34 @@ private struct LayoutStrip: View {
     @State private var insertion: LayoutInsertion?
     @State private var hoveredIconID: CGWindowID?
 
+    private var iconCount: Int {
+        icons.count + (group == .visible ? model.extraVisibleIconCount : 0)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(model.language.text(group.rawValue)).font(.headline).accessibilityAddTraits(.isHeader)
+            HStack {
+                Text("\(model.language.text(group.rawValue)) (\(iconCount))")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if model.batchGroup == group {
+                    Group {
+                        Button(model.language.text("Select All"), action: model.selectAllInBatch)
+                            .disabled(model.selectableBatchIDs == model.batchSelection)
+                        Button(model.language.text("Deselect All"), action: model.deselectAllInBatch)
+                            .disabled(model.batchSelection.isEmpty)
+                        Button(model.language.text("Invert Selection"), action: model.invertBatchSelection)
+                            .disabled(model.selectableBatchIDs.isEmpty)
+                    }
+                    .controlSize(.small)
+                }
+                Button(model.language.text(model.batchGroup == group ? "Done" : "Batch Organize")) {
+                    model.toggleBatchMode(in: group)
+                }
+                .controlSize(.small)
+                .disabled(model.batchGroup != nil ? model.batchGroup != group : !model.canDrag)
+            }
             GeometryReader { geometry in
                 ScrollView(.horizontal) {
                     HStack(spacing: 8) {
@@ -1176,19 +1576,24 @@ private struct LayoutStrip: View {
                                 .frame(minHeight: 36)
                                 .overlay(alignment: .topTrailing) { lockBadge }
                                 .help(model.language.text("New icons appear here · Fixed position"))
-                            (model.dividerIcon == .ellipsis
-                                ? Image(nsImage: DividerIcon.ellipsisImage)
-                                : Image(systemName: model.dividerIcon.symbol(collapsed: true)))
-                                .font(.system(size: model.dividerIcon == .dot ? 7 : 13,
-                                              weight: model.dividerIcon == .ellipsis ? .semibold : .regular))
-                                .foregroundStyle(.white)
-                                .frame(width: 32, height: 36)
-                                .overlay(alignment: .topTrailing) { lockBadge }
-                                .accessibilityLabel("Divider Icon, \(model.dividerIcon.rawValue)")
-                                .help(model.language.text("Divider Icon · Fixed position"))
                         }
                         ForEach(icons) { icon in
-                            tile(icon)
+                            Group {
+                                if icon.isTidyToggle {
+                                    (model.dividerIcon == .ellipsis
+                                        ? Image(nsImage: DividerIcon.ellipsisImage)
+                                        : Image(systemName: model.dividerIcon.symbol(collapsed: true)))
+                                        .font(.system(size: model.dividerIcon == .dot ? 7 : 13,
+                                                      weight: model.dividerIcon == .ellipsis ? .semibold : .regular))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 32, height: 36)
+                                        .overlay(alignment: .topTrailing) { lockBadge }
+                                        .accessibilityLabel("Divider Icon, \(model.dividerIcon.rawValue)")
+                                        .help(model.language.text("Divider Icon · Fixed position"))
+                                } else {
+                                    tile(icon)
+                                }
+                            }
                                 .onHover { hovering in
                                     if hovering {
                                         hoveredIconID = icon.id
@@ -1238,7 +1643,7 @@ private struct LayoutStrip: View {
                         isEnabled: model.canDrag,
                         findInsertion: { insertion(at: $0, viewportWidth: geometry.size.width) },
                         showInsertion: { if insertion != $0 { insertion = $0 } },
-                        accept: { token, anchor in model.acceptDrop([token], in: group, before: anchor) }
+                        accept: { token, anchor in model.acceptDrop(token, in: group, before: anchor) }
                     ))
                 }
                 .defaultScrollAnchor(.trailing, for: .initialOffset)
@@ -1265,7 +1670,7 @@ private struct LayoutStrip: View {
             )
             .overlayPreferenceValue(HoverIconAnchor.self) { anchor in
                 GeometryReader { geometry in
-                    if let anchor, let icon = icons.first(where: { $0.id == hoveredIconID }),
+                    if let anchor, let icon = icons.first(where: { $0.id == hoveredIconID }), !icon.isTidyToggle,
                        insertion == nil {
                         let frame = geometry[anchor]
                         if frame.maxX > 0, frame.minX < geometry.size.width {
@@ -1292,7 +1697,9 @@ private struct LayoutStrip: View {
     }
 
     private func insertion(at x: CGFloat, viewportWidth: CGFloat) -> LayoutInsertion {
-        let movable = icons.filter(\.isMovable).compactMap { icon in
+        let movable = icons.filter {
+            $0.canAnchorDrop && (model.batchGroup != group || !model.batchSelection.contains($0.id))
+        }.compactMap { icon in
             frames[icon.id].map { (icon.id, $0) }
         }
         if let (id, frame) = movable.first(where: { x < $0.1.midX }) {
@@ -1319,6 +1726,8 @@ private struct LayoutStrip: View {
     }
 
     @ViewBuilder private func tile(_ icon: MenuBarIcon) -> some View {
+        let selecting = model.batchGroup == group && icon.isMovable
+        let selected = selecting && model.batchSelection.contains(icon.id)
         let content = Group {
             if let image = icon.image {
                 NativeStatusItemPreview(item: icon, image: image)
@@ -1330,11 +1739,16 @@ private struct LayoutStrip: View {
                     .padding(6)
             }
         }
-        .frame(minHeight: 36)
+        .frame(minWidth: selecting ? 32 : nil, minHeight: 36)
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 6).fill(.white.opacity(0.24))
+            }
+        }
         .overlay(alignment: .topTrailing) {
             if icon.isSystemFixed {
                 lockBadge
-            } else if icon.isNew {
+            } else if icon.isNew && !selecting {
                 Text("NEW")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.white)
@@ -1349,11 +1763,36 @@ private struct LayoutStrip: View {
         .accessibilityHint(icon.isSystemFixed ? model.language.text("Fixed by macOS") : "")
         .contentShape(Rectangle())
 
-        if icon.isMovable && model.canDrag {
-            let token = model.dragToken(for: icon)
-            content.onDrag { LayoutDrop.provider(for: token) }
-        } else {
-            content
+        Group {
+            if model.canDrag && icon.isMovable && (model.batchGroup == nil || selected) {
+                content
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if selecting { model.toggleBatchSelection(icon.id) }
+                    })
+                    .onDrag {
+                        guard let token = model.dragToken(for: icon, in: group) else { return NSItemProvider() }
+                        return LayoutDrop.provider(for: token)
+                    }
+            } else if selecting {
+                content.onTapGesture { model.toggleBatchSelection(icon.id) }
+            } else {
+                content
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if selecting {
+                Button {
+                    model.toggleBatchSelection(icon.id)
+                } label: {
+                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 19, height: 17)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(model.language.text(selected ? "Deselect" : "Select")) \(icon.displayName)")
+            }
         }
     }
 }

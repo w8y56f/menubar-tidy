@@ -69,9 +69,30 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private var settingsWindowTitle: String {
         let title = settings.language.text("Menu Bar Tidy Settings")
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-        return "\(title) (v\(version))"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        let versionedTitle = "\(title) (v\(version))"
+        #if DEBUG
+        if let timestamp = Self.buildTimestamp {
+            return "\(versionedTitle) — Last Modified Time: \(timestamp)"
+        }
+        #endif
+        return versionedTitle
     }
+
+    #if DEBUG
+    private static let buildTimestamp: String? = {
+        guard let url = Bundle.main.url(forResource: "BuildTimestamp", withExtension: "txt"),
+              let contents = try? String(contentsOf: url, encoding: .utf8),
+              let date = ISO8601DateFormatter().date(from: contents.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return nil }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: date)
+    }()
+    #endif
 
     func updateInterfaceLanguage() {
         contextMenu.removeAllItems()
@@ -146,6 +167,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         if overflowPanel?.isVisible == true, !activatingOverflowItem {
             dismissOverflow()
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard activatingOverflowItem, let task = overflowTask else { return .terminateNow }
+        endActivation = true
+        Task {
+            await task.value
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -230,6 +261,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let event = NSApp.currentEvent
         if let event, event.type == .rightMouseUp {
             trackingContextMenu = true
+            contextMenu.appearance = NSApp.effectiveAppearance
             NSMenu.popUpContextMenu(contextMenu, with: event, for: sender)
             trackingContextMenu = false
             presentRequestedSettings()
@@ -307,8 +339,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let height = screen.menuBarHeight
         let frame = NSRect(x: max(usable.minX, min(anchor - width / 2, usable.maxX - width)),
                            y: screen.frame.maxY - 2 * height - 4, width: width, height: height)
-        panel.contentView = NSHostingView(rootView: HiddenItemsRow(items: items, model: panel.model) { [weak self] item in
-            self?.activateOverflowItem(item)
+        panel.contentView = NSHostingView(rootView: HiddenItemsRow(items: items, model: panel.model) { [weak self] item, right in
+            self?.activateOverflowItem(item, right: right)
         })
         panel.setFrame(frame, display: true)
         panel.makeKeyAndOrderFront(nil)
@@ -336,48 +368,61 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
-    private func activateOverflowItem(_ item: MenuBarIcon) {
-        guard !activatingOverflowItem, let panel = overflowPanel, let screen = overflowScreen else { return }
-        activatingOverflowItem = true
-        panel.model.unavailable = nil
-        overflowTask = Task { [weak self, weak panel] in
-            guard let self, let panel else { return }
-            defer {
-                activatingOverflowItem = false
-                if !Task.isCancelled { overflowTask = nil }
-            }
-            panel.orderOut(nil)
-            isCollapsed = false
-            updateLayout()
-            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+    func expandForActivation(_ expanded: Bool) {
+        isCollapsed = !expanded
+        if expanded { divider.length = expandedDividerWidth } else { updateLayout() }
+    }
 
-            let previousMenus = menuWindowIDs()
-            if let message = settings.pressOverflowItem(item, on: screen) {
-                isCollapsed = true
-                updateLayout()
-                panel.model.unavailable = message
-                panel.makeKeyAndOrderFront(nil)
-            } else {
-                await waitForNativeMenu(excluding: previousMenus)
-                guard !Task.isCancelled else { return }
-                dismissOverflow(cancelOperation: false)
+    private(set) var endActivation = false
+
+    private func activateOverflowItem(_ item: MenuBarIcon, right: Bool) {
+        guard !activatingOverflowItem, let panel = overflowPanel, let screen = overflowScreen else { return }
+        panel.orderOut(nil)
+        activatingOverflowItem = true
+        endActivation = false
+        overflowTask = Task { [weak self] in
+            guard let self else { return }
+            let message = await settings.activateHidden(item, on: screen, right: right) { previous in
+                await self.waitForNativeMenu(excluding: previous)
             }
+            activatingOverflowItem = false
+            overflowTask = nil
+            dismissOverflow(cancelOperation: false)
+            if let message { NSLog("Overflow activation: \(message)") }
         }
     }
 
-    private func waitForNativeMenu(excluding previousMenus: Set<CGWindowID>) async {
-        for _ in 0..<5 {
-            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-            if !menuWindowIDs().subtracting(previousMenus).isEmpty {
-                while !menuWindowIDs().subtracting(previousMenus).isEmpty {
-                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+    private func waitForNativeMenu(excluding previous: Set<CGWindowID>) async {
+        let deadline = ContinuousClock.now + .seconds(1)
+        var detected = false
+        let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) {
+            [weak self] event in
+            MainActor.assumeIsolated {
+                if event.type == .keyDown {
+                    if event.keyCode == 53 { self?.endActivation = true }
+                } else if let point = event.cgEvent?.location, event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0 {
+                    let inside = transientWindows().contains { !previous.contains($0.key) && $0.value.contains(point) }
+                    if !inside { self?.endActivation = true }
                 }
-                return
             }
         }
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+        var emptySamples = 0
+        while !endActivation {
+            try? await Task.sleep(for: .milliseconds(80))
+            if transientWindows().keys.contains(where: { !previous.contains($0) }) {
+                detected = true
+                emptySamples = 0
+            } else if detected {
+                emptySamples += 1
+                if emptySamples >= 2 { break }
+            } else if ContinuousClock.now >= deadline { break }
+        }
+        NSLog("Overflow interaction finished, detected window=\(detected)")
     }
 
     private func dismissOverflow(cancelOperation: Bool = true) {
+        if activatingOverflowItem { endActivation = true; return }
         if cancelOperation { overflowTask?.cancel() }
         overflowTask = nil
         if let monitor = overflowGlobalMonitor { NSEvent.removeMonitor(monitor) }
@@ -447,29 +492,44 @@ private final class HiddenItemsPanel: NSPanel {
 
 @MainActor
 private final class HiddenItemsRowModel: ObservableObject {
-    @Published var unavailable: String?
     @Published var colors: OverflowBarColors?
+}
+
+private struct SecondaryClick: NSViewRepresentable {
+    final class Target: NSView {
+        var action: (() -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard NSApp.currentEvent?.type == .rightMouseDown else { return nil }
+            return super.hitTest(point)
+        }
+        override func rightMouseUp(with event: NSEvent) { action?() }
+        override func rightMouseDown(with event: NSEvent) {}
+    }
+    func makeNSView(context: Context) -> Target { Target() }
+    func updateNSView(_ view: Target, context: Context) { view.action = action }
+    let action: () -> Void
 }
 
 private struct HiddenItemsRow: View {
     let items: [MenuBarIcon]
     @ObservedObject var model: HiddenItemsRowModel
-    let activate: (MenuBarIcon) -> Void
+    let activate: (MenuBarIcon, Bool) -> Void
 
     var body: some View {
         GeometryReader { geometry in
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     ForEach(items) { item in
-                        Button { activate(item) } label: {
+                        Button { activate(item, false) } label: {
                             itemLabel(item)
                                 .padding(.horizontal, 3)
                                 .frame(minWidth: 34, minHeight: 30)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel(item.name)
-                        .help(item.name)
+                        .overlay { SecondaryClick { activate(item, true) } }
+                        .accessibilityLabel(item.displayName)
+                        .help(item.displayName)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -487,16 +547,6 @@ private struct HiddenItemsRow: View {
             }
         }
         .environment(\.colorScheme, model.colors?.colorScheme ?? .dark)
-        .overlay(alignment: .trailing) {
-            if let name = model.unavailable {
-                Label(name, systemImage: "exclamationmark.circle")
-                    .font(.caption)
-                    .padding(7)
-                    .background(.thickMaterial, in: Capsule())
-                    .padding(.trailing, 8)
-                    .allowsHitTesting(false)
-            }
-        }
         .accessibilityLabel("Hidden menu bar items")
     }
 
@@ -560,11 +610,16 @@ private struct OverflowBarColors {
     }
 }
 
-private func menuWindowIDs() -> Set<CGWindowID> {
+func transientWindows() -> [CGWindowID: CGRect] {
     let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
     let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
-    return Set(windows.compactMap { window in
-        guard window[kCGWindowLayer as String] as? Int == menuLevel else { return nil }
-        return window[kCGWindowNumber as String] as? CGWindowID
+    return Dictionary(uniqueKeysWithValues: windows.compactMap { window -> (CGWindowID, CGRect)? in
+        guard let layer = window[kCGWindowLayer as String] as? Int,
+              let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+              let id = window[kCGWindowNumber as String] as? CGWindowID,
+              layer == menuLevel || (layer > 0 && frame.height > 45 && frame.width > 45)
+                || (layer == 0 && frame.minY <= 45 && frame.height > 45) else { return nil }
+        return (id, frame)
     })
 }

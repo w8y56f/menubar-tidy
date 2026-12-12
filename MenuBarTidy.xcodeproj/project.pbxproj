@@ -89,11 +89,11 @@
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
-			name = "Write Build Timestamp";
-			outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/BuildTimestamp.txt");
+			name = "Write Build Metadata";
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/BuildTimestamp.txt", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/GitRevision.txt");
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\n/bin/date -u '+%Y-%m-%dT%H:%M:%SZ' > \"$SCRIPT_OUTPUT_FILE_0\"\n";
+			shellScript = "set -eu\nif [ \"$CONFIGURATION\" = Debug ]; then\n    /bin/date -u '+%Y-%m-%dT%H:%M:%SZ' > \"$SCRIPT_OUTPUT_FILE_0\"\nelse\n    /bin/rm -f \"$SCRIPT_OUTPUT_FILE_0\"\nfi\nrevision=$(/usr/bin/git -C \"$SRCROOT\" rev-parse --short HEAD 2>/dev/null || true)\nif [ -n \"$revision\" ]; then\n    changes=$(GIT_OPTIONAL_LOCKS=0 /usr/bin/git -C \"$SRCROOT\" status --porcelain --untracked-files=normal)\n    if [ -n \"$changes\" ]; then revision=\"$revision - dirty\"; fi\nfi\nprintf '%s\\n' \"$revision\" > \"$SCRIPT_OUTPUT_FILE_1\"\n";
 		};
 		A10000000000000000000009 = {
 			isa = PBXSourcesBuildPhase;
@@ -120,6 +120,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				SDKROOT = macosx;
 				SWIFT_VERSION = 6.0;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
@@ -146,7 +147,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSUIElement = YES;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.stone.menubartidy.dev;
 				PRODUCT_NAME = "Menu Bar Tidy";
 			};
@@ -160,7 +161,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSUIElement = YES;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.stone.menubartidy;
 				PRODUCT_NAME = "Menu Bar Tidy";
 			};
