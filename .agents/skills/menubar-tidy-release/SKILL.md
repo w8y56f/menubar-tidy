@@ -17,6 +17,6 @@ description: Package and publish a stable Menu Bar Tidy release on GitHub with b
 ## 打包与发布
 
 1. 根据上一次正式版本以来的实际改动撰写一份 Markdown 发布说明，使用 `## 中文` 和 `## English` 两部分。两部分覆盖相同的用户可见改动、升级步骤和签名状态。使用 ad hoc 签名时，两部分都说明未经 Apple 公证。将这份说明用于 GitHub Release，并将其可读文本传给 Sparkle 清单发布步骤。
-2. 使用 `scripts/release-updates.py` 的 `package`、`upload`、`feed` 流程。先上传 ZIP，从公开下载地址重新下载并验证 SHA-256，最后发布签名清单。始终发布为 GitHub 正式 Release（`draft=false`、`prerelease=false`），并写入完整的双语正文。
-3. 获准覆盖时，使用同一版本标签。为新构建使用包含构建号的独立 ZIP 文件名，保留旧 ZIP，直到应用使用的公开地址验证通过，以便仍在缓存中的旧清单继续有效。已有 tag 所需的变更以用户授权的范围为准。脚本同构建号重试适用于内容相同的清单。
-4. 核对远端标签、Release 状态、双语正文、公开 ZIP 及应用实际使用的清单地址。最终报告版本、构建号、Release 链接及更新源校验结果。若清单发布或 CDN 校验失败，保留已验证的 ZIP，用原参数独立重试 `feed`。
+2. 使用 `scripts/release-updates.py` 的 `package`、`upload`、`feed` 流程。先上传通用 DMG（文件名采用 `menubar-tidy-<版本号>-universal.dmg`，例如 `menubar-tidy-0.2.1-universal.dmg`），从公开下载地址重新下载并验证 SHA-256，最后发布签名清单。始终发布为 GitHub 正式 Release（`draft=false`、`prerelease=false`），并写入完整的双语正文。
+3. 获准覆盖时，使用同一版本标签。先上传并校验新 DMG，待新清单验证通过后再移除获准替换的旧安装包。若现有签名清单已引用同名 DMG，使用新版本号发布新构建，以免缓存中的清单用旧签名校验新文件。已有 tag 所需的变更以用户授权的范围为准。脚本同构建号重试适用于内容相同的清单。
+4. 核对远端标签、Release 状态、双语正文、公开 DMG 及应用实际使用的清单地址。最终报告版本、构建号、Release 链接及更新源校验结果。若清单发布或 CDN 校验失败，保留已验证的 DMG，用原参数独立重试 `feed`。

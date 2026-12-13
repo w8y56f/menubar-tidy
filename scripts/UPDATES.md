@@ -1,6 +1,6 @@
 # 发布应用内更新
 
-Sparkle 2.10.1 使用 Ed25519 验证清单和 ZIP。正式构建保留 `com.stone.menubartidy`，使用 ad hoc 签名，未经 Apple 公证。启动后的更新验证和 Apple 公证是两项独立的检查。
+Sparkle 2.10.1 使用 Ed25519 验证清单和 DMG。正式构建保留 `com.stone.menubartidy`，使用 ad hoc 签名，未经 Apple 公证。启动后的更新验证和 Apple 公证是两项独立的检查。
 
 ## 正式发布
 
@@ -12,20 +12,20 @@ Sparkle 2.10.1 使用 Ed25519 验证清单和 ZIP。正式构建保留 `com.ston
 "$SPARKLE_BIN/generate_keys" --account menubar-tidy-production
 ```
 
-将下面的环境变量设置为已经确认的公开仓库、版本、构建号、ZIP 文件名和纯文本更新说明路径。构建号必须比曾发布的构建号大。脚本需要 Python 3.9+、Xcode 和已登录的 GitHub CLI。
+将下面的环境变量设置为已经确认的公开仓库、版本、构建号、DMG 路径（文件名为 `menubar-tidy-<版本号>-universal.dmg`）和纯文本更新说明路径。构建号必须比曾发布的构建号大。脚本需要 Python 3.9+、Xcode 和已登录的 GitHub CLI。
 
 ```bash
 release=(python3 scripts/release-updates.py --tools "$SPARKLE_BIN" --account menubar-tidy-production)
-"${release[@]}" package --repo "$RELEASE_REPO" --version "$VERSION" --build "$BUILD" --archive "$ZIP"
-"${release[@]}" upload --repo "$RELEASE_REPO" --tag "v$VERSION" --archive "$ZIP"
-"${release[@]}" feed --repo "$RELEASE_REPO" --tag "v$VERSION" --archive "$ZIP" --notes "$NOTES"
+"${release[@]}" package --repo "$RELEASE_REPO" --version "$VERSION" --build "$BUILD" --archive "$DMG"
+"${release[@]}" upload --repo "$RELEASE_REPO" --tag "v$VERSION" --archive "$DMG"
+"${release[@]}" feed --repo "$RELEASE_REPO" --tag "v$VERSION" --archive "$DMG" --notes "$NOTES"
 ```
 
-`upload` 先提交 ZIP，再从 GitHub 的公开下载地址重新下载并核对 SHA-256。首次创建 Release 时会注明 ad hoc 签名和未经 Apple 公证。已存在的 Release 也必须保留这一说明。
+`upload` 先提交 DMG，再从 GitHub 的公开下载地址重新下载并核对 SHA-256。首次创建 Release 时会注明 ad hoc 签名和未经 Apple 公证。已存在的 Release 也必须保留这一说明。
 
-`feed` 在签名并提交清单前再次校验公开 ZIP。更新说明包含在签名清单中，清单生成后由脚本等待应用所用的固定 HTTPS 地址返回相同字节。如果发布或 CDN 校验失败，用原 ZIP、版本和说明单独重跑 `feed`。同一构建重新发布时，脚本只接受内容相同的清单。
+`feed` 在签名并提交清单前再次校验公开 DMG。更新说明包含在签名清单中，清单生成后由脚本等待应用所用的固定 HTTPS 地址返回相同字节。如果发布或 CDN 校验失败，用原 DMG、版本和说明单独重跑 `feed`。同一构建重新发布时，脚本只接受内容相同的清单。
 
-没有更新器的旧版本用户需要从 Releases 下载 ZIP，退出旧进程并在「应用程序」中覆盖安装一次。保持正式 Bundle Identifier，以便新版本继续读取原有设置。
+没有更新器的旧版本用户需要从 Releases 下载并打开 DMG，退出旧进程，将应用拖到「应用程序」中覆盖安装一次。保持正式 Bundle Identifier，以便新版本继续读取原有设置。
 
 ## 本地验收
 

@@ -39,7 +39,22 @@ def digest(path):
     return sha.digest()
 
 
+def dmg_name(version):
+    return f"menubar-tidy-{version}-universal.dmg"
+
+
 def archive_info(archive):
+    if archive.suffix == ".dmg":
+        with tempfile.TemporaryDirectory() as mount:
+            run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount,
+                archive, stdout=subprocess.DEVNULL)
+            try:
+                apps = list(Path(mount).glob("*.app"))
+                if len(apps) != 1:
+                    raise ValueError("Expected one top-level application in the DMG.")
+                return plistlib.loads((apps[0] / "Contents/Info.plist").read_bytes())
+            finally:
+                run("hdiutil", "detach", mount, stdout=subprocess.DEVNULL)
     with ZipFile(archive) as zipped:
         plists = [name for name in zipped.namelist() if name.count("/") == 2
                   and name.endswith(".app/Contents/Info.plist")]
@@ -106,8 +121,10 @@ def package(args, feed):
         raise ValueError("Use a three-part version such as 0.2.1.")
     if not re.fullmatch(r"[1-9][0-9]*", args.build):
         raise ValueError("The build number must be a positive integer.")
+    if args.archive.name != dmg_name(args.version):
+        raise ValueError(f"Name the output DMG {dmg_name(args.version)}.")
     if args.archive.exists():
-        raise ValueError("The output ZIP already exists. Use a new path.")
+        raise ValueError("The output DMG already exists. Use a new path.")
     key = output(args.tools / "generate_keys", "--account", args.account, "-p").decode().strip()
     with tempfile.TemporaryDirectory() as temporary:
         build = Path(temporary)
@@ -120,10 +137,17 @@ def package(args, feed):
         run("codesign", "--verify", "--deep", "--strict", app)
         args.archive.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.archive.parent) as staging:
-            zip_path = Path(staging) / args.archive.name
-            run("ditto", "-c", "-k", "--keepParent", app, zip_path)
-            validate_release_archive(zip_path, args, feed)
-            os.link(zip_path, args.archive)
+            staging = Path(staging)
+            contents = staging / "contents"
+            contents.mkdir()
+            run("ditto", app, contents / app.name)
+            (contents / "Applications").symlink_to("/Applications")
+            image = staging / args.archive.name
+            run("hdiutil", "create", "-quiet", "-format", "UDZO", "-fs", "HFS+",
+                "-volname", "Menu Bar Tidy", "-srcfolder", contents, image)
+            run("hdiutil", "verify", image)
+            validate_release_archive(image, args, feed)
+            os.link(image, args.archive)
     print(f"Packaged {args.archive}")
 
 
@@ -168,13 +192,13 @@ def verify_asset(args, temporary):
         raise ValueError("Expected a public, stable release for this tag.")
     asset = next((asset for asset in release["assets"] if asset["name"] == args.archive.name), None)
     if asset is None:
-        raise ValueError("Upload the ZIP before publishing the appcast.")
+        raise ValueError("Upload the DMG before publishing the appcast.")
     url = asset["browser_download_url"]
-    downloaded = temporary / "download.zip"
+    downloaded = temporary / "download.dmg"
     download(url, downloaded)
     if digest(downloaded) != digest(args.archive):
-        raise ValueError("The public GitHub ZIP has a different SHA-256.")
-    print(f"Verified GitHub ZIP SHA-256 {digest(downloaded).hex()}", flush=True)
+        raise ValueError("The public GitHub DMG has a different SHA-256.")
+    print(f"Verified GitHub DMG SHA-256 {digest(downloaded).hex()}", flush=True)
     return url, release["html_url"]
 
 
@@ -263,8 +287,8 @@ def main():
     info = validate_release_archive(args.archive, args, feed)
     if args.tag != "v" + info["CFBundleShortVersionString"]:
         raise ValueError("The release tag must match the archive version, prefixed with v.")
-    if not re.fullmatch(r"[\w.-]+\.zip", args.archive.name):
-        raise ValueError("Use a ZIP asset name with letters, digits, dots, underscores, or hyphens.")
+    if args.archive.name != dmg_name(info["CFBundleShortVersionString"]):
+        raise ValueError("Use the versioned universal DMG filename for a release.")
     if args.command == "upload":
         release = get_release(args)
         if not release:
