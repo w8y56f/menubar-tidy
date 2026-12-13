@@ -25,6 +25,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
     static let hiddenName = "MenuBarTidy.Divider"
     static let alwaysHiddenName = "MenuBarTidy.AlwaysHidden"
     private lazy var settings = SettingsModel(controller: self)
+    private let updates = AppUpdates()
     private var settingsWindow: NSWindow?
     private var trackingContextMenu = false
     private var settingsRequested = false
@@ -54,6 +55,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         toggle.button?.sendAction(on: [.leftMouseDown, .rightMouseUp])
         NSApp.appearance = settings.theme.appearance
         updateInterfaceLanguage()
+        updates.start()
         iconMonitor = Task { [weak self] in
             while !Task.isCancelled {
                 guard let interval = self?.settings.menuBarCheckInterval else { return }
@@ -95,6 +97,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
     #endif
 
     func updateInterfaceLanguage() {
+        updates.language = settings.language
         contextMenu.removeAllItems()
         settingsWindow?.title = settingsWindowTitle
         divider.button?.toolTip = settings.language.text("Hold ⌘ and drag icons to the left of this divider to hide them.")
@@ -102,6 +105,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let preferences = NSMenuItem(title: settings.language.text("Settings…"), action: #selector(requestSettings), keyEquivalent: ",")
         preferences.target = self
         contextMenu.addItem(preferences)
+        addUpdateItem(to: contextMenu)
         contextMenu.addItem(.separator())
 
         let quit = NSMenuItem(
@@ -119,6 +123,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let mainMenu = NSMenu()
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Menu Bar Tidy")
+        addUpdateItem(to: appMenu)
+        appMenu.addItem(.separator())
         let quit = appMenu.addItem(withTitle: settings.language.text("Quit Menu Bar Tidy"),
                                    action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
@@ -131,6 +137,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
         NSApp.mainMenu = mainMenu
+    }
+
+    private func addUpdateItem(to menu: NSMenu) {
+        let item = menu.addItem(withTitle: settings.language.text("Check for Updates…"),
+                                action: #selector(checkForUpdates), keyEquivalent: "")
+        item.target = self
+    }
+
+    @objc private func checkForUpdates() {
+        DispatchQueue.main.async { [weak self] in self?.updates.check() }
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
@@ -147,9 +163,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if sender.activationPolicy() == .regular, let window = settingsWindow {
+        if let window = settingsWindow, window.isVisible {
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
+        } else if !updates.hasOpenWindow {
+            requestSettings()
         }
         return false
     }
@@ -203,7 +221,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func showSettings(on screen: NSScreen?) {
         if overflowPanel != nil || overflowTask != nil { dismissOverflow() }
         if settingsWindow == nil {
-            let hosting = NSHostingController(rootView: SettingsView(model: settings))
+            let hosting = NSHostingController(rootView: SettingsView(model: settings, updates: updates))
             let window = NSWindow(contentViewController: hosting)
             window.title = settingsWindowTitle
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]

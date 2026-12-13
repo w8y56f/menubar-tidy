@@ -15,3 +15,7 @@ Open `MenuBarTidy.xcodeproj` in Xcode and run the **MenuBarTidy** scheme. If the
 With local signing configured, run `./scripts/install-dev.sh` to install the development build at `/Applications/Menu Bar Tidy Dev.app`.
 
 In the app's **Permissions** page, grant Accessibility access to move icons and Screen Recording access to see their previews. The app simulates a Command-drag to update the macOS menu bar, so the pointer may briefly shift.
+
+## In-app updates
+
+In releases with an update feed, choose **Check for Updates…** from the app menu or use **About** in Settings to check now or manage automatic checks. To upgrade from an earlier build without an updater, download an updater-enabled release from GitHub and replace the installed app once. See the [release guide](scripts/UPDATES.md) for packaging and publishing.

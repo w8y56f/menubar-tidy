@@ -64,6 +64,32 @@ enum InterfaceLanguage: String, CaseIterable {
         "Theme": "主题",
         "Light": "浅色",
         "Dark": "深色",
+        "Check for Updates…": "检查更新…",
+        "Check Now": "立即检查",
+        "Automatically Check for Updates": "自动检查更新",
+        "The update feed is not configured.": "尚未配置更新源。",
+        "An update check is already in progress.": "已在检查更新。",
+        "Checking for Updates…": "正在检查更新…",
+        "Software Update": "软件更新",
+        "Update Available": "发现新版",
+        "Stop checking for updates automatically": "不再自动检查更新",
+        "You can turn automatic checks back on in About.": "你可以在「关于」中重新开启自动检查更新。",
+        "No release notes are available.": "暂无更新说明。",
+        "Skip This Version": "跳过此版本",
+        "Later": "稍后",
+        "Install Update": "安装更新",
+        "This Update Requires a Newer macOS": "此更新需要较新的 macOS",
+        "This Update Is Incompatible": "此更新与当前系统不兼容",
+        "You’re Up to Date": "已是最新版",
+        "Update Failed": "更新失败",
+        "Downloading Update…": "正在下载更新…",
+        "Verifying and Preparing Update…": "正在验证并准备更新…",
+        "Update Ready to Install": "更新已准备好",
+        "Install and Restart": "安装并重启",
+        "Installing Update…": "正在安装更新…",
+        "Cancel": "取消",
+        "OK": "好",
+        "Retry": "重试",
         "Settings…": "设置…",
         "Quit Menu Bar Tidy": "退出 Menu Bar Tidy",
         "Menu Bar Tidy Settings": "Menu Bar Tidy 设置",
@@ -1331,6 +1357,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    @ObservedObject var updates: AppUpdates
     @State private var selection: SettingsPage? = .general
 
     var body: some View {
@@ -1521,6 +1548,14 @@ struct SettingsView: View {
             Text("Menu Bar Tidy").font(.system(size: 15, weight: .semibold))
             Text(Self.aboutVersion).monospacedDigit().foregroundStyle(.secondary)
             Text("Powered by Stone Wang").foregroundStyle(.secondary)
+            Toggle(model.language.text("Automatically Check for Updates"),
+                   isOn: Binding(get: { updates.automatic }, set: { updates.setAutomatic($0) }))
+                .disabled(!updates.available)
+            Button(model.language.text("Check Now")) { updates.check() }
+            if !updates.available {
+                Text(model.language.text("The update feed is not configured."))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
