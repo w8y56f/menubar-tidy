@@ -9,7 +9,9 @@ bundle_id="com.stone.menubartidy.dev"
 
 xcodebuild -quiet -project "$project_dir/MenuBarTidy.xcodeproj" \
     -scheme MenuBarTidy -configuration Debug -destination 'platform=macOS' \
-    -derivedDataPath "$build_dir" build
+    -derivedDataPath "$build_dir" \
+    TIDY_UPDATE_FEED_URL="${TIDY_UPDATE_FEED_URL:-}" \
+    TIDY_UPDATE_PUBLIC_KEY="${TIDY_UPDATE_PUBLIC_KEY:-}" build
 
 if [[ -e "$destination" || -L "$destination" ]]; then
     existing_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
@@ -30,7 +32,7 @@ cleanup() {
 trap cleanup EXIT
 
 ditto "$built_app" "$stage/new.app"
-codesign --verify "$stage/new.app"
+codesign --verify --deep --strict "$stage/new.app"
 if [[ -d "$destination" ]]; then
     mv "$destination" "$stage/previous.app"
 fi
